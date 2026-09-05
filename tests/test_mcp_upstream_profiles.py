@@ -328,7 +328,6 @@ def test_discovery_http_status_text_is_never_exposed(profile, status, caplog):
         "ok": False,
         "error": "upstream_http_error",
         "message": f"MCP server returned HTTP {status}.",
-        "server_url": "http://localhost:9799/mcp",
     }
     client_factory.assert_called_once_with(
         timeout=1,
@@ -372,7 +371,6 @@ def test_mcp_discover_route_does_not_expose_redirect_metadata(caplog):
         "ok": False,
         "error": "upstream_http_error",
         "message": "MCP server returned HTTP 302.",
-        "server_url": "http://localhost:9799/mcp",
     }
     exposed = api_response.text + caplog.text
     assert all(sentinel not in exposed for sentinel in UPSTREAM_SENTINELS)
@@ -428,7 +426,6 @@ def test_discovery_unexpected_upstream_exception_text_is_generic(profile, caplog
         "ok": False,
         "error": "mcp_discovery_error",
         "message": "MCP discovery failed.",
-        "server_url": "http://localhost:9799/mcp",
     }
     exposed = json.dumps(outcome, sort_keys=True) + caplog.text
     assert all(sentinel not in exposed for sentinel in UPSTREAM_SENTINELS)

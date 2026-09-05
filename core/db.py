@@ -22,9 +22,10 @@ import logging
 import copy
 import re
 import uuid
+import contextvars
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
-from threading import Lock
+from threading import Lock, RLock
 from typing import Optional, List, Dict, Any, Sequence
 from urllib.parse import urlparse
 from core import audit_envelope
@@ -41,7 +42,10 @@ logger = logging.getLogger("interlock.db")
 DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
 USE_POSTGRES = DATABASE_URL.startswith(("postgresql://", "postgres://"))
 DB_PATH = os.getenv("FIREWALL_DB_PATH", "data/firewall.db")
-_db_lock = Lock()  # SQLite is fine concurrent-read, one-writer; lock guards writes
+_db_lock = RLock()  # Reentrant only for synchronous discovery's nested writers.
+_discovery_transaction: contextvars.ContextVar[Optional[tuple[Any, str]]] = (
+    contextvars.ContextVar("mcp_discovery_transaction", default=None)
+)
 _pg_pool = None
 _pg_pool_lock = Lock()
 
@@ -301,6 +305,10 @@ def _run_schema_statements(conn, *, indexes: bool) -> None:
 
 @contextmanager
 def get_conn():
+    discovery = _discovery_transaction.get()
+    if discovery is not None:
+        yield discovery[0]
+        return
     raw = None
     if USE_POSTGRES:
         pool = _get_postgres_pool()
@@ -390,6 +398,7 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
     verified        INTEGER NOT NULL DEFAULT 0,
     environment     TEXT    NOT NULL DEFAULT 'production',
     probes_enabled  INTEGER NOT NULL DEFAULT 0,
+    registration_generation TEXT NOT NULL DEFAULT '',
     registered_at   TEXT    NOT NULL
 );
 
@@ -835,6 +844,9 @@ def init_db() -> None:
         _ensure_column(conn, "mcp_servers", "auth_type", "TEXT NOT NULL DEFAULT 'none'")
         _ensure_column(conn, "mcp_servers", "auth_header", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(
+            conn, "mcp_servers", "registration_generation", "TEXT NOT NULL DEFAULT ''"
+        )
+        _ensure_column(
             conn, "mcp_servers", "auth_token_env", "TEXT NOT NULL DEFAULT ''"
         )
         _ensure_column(
@@ -1263,6 +1275,13 @@ def _serialized_chain_append(conn, table: str):
     (held by callers) plus the single-writer database already serialize
     appends.
     """
+    if _discovery_transaction.get() is not None:
+        if _is_postgres_conn(conn):
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(?)", (_audit_chain_lock_key(table),)
+            )
+        yield
+        return
     if not _is_postgres_conn(conn):
         yield
         return
@@ -3131,8 +3150,9 @@ def register_mcp_server(server_id: str, config: dict) -> bool:
                 INSERT INTO mcp_servers
                   (server_id, url, description, allowed_tools, blocked_tools,
                    rate_limit, auth_type, auth_header, auth_token_env, verified,
-                   upstream_protocol_profile, environment, probes_enabled, registered_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   upstream_protocol_profile, environment, probes_enabled,
+                   registration_generation, registered_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     server_id,
@@ -3148,6 +3168,7 @@ def register_mcp_server(server_id: str, config: dict) -> bool:
                     upstream_protocol_profile,
                     environment,
                     probes_enabled,
+                    uuid.uuid4().hex,
                     datetime.now(timezone.utc).isoformat(),
                 ),
             )
@@ -3191,6 +3212,53 @@ def lookup_mcp_server_by_url(url: str) -> Optional[Dict[str, Any]]:
             (url,),
         ).fetchone()
     return _mcp_row_to_dict(row) if row else None
+
+
+class MCPDiscoveryBindingChanged(ValueError):
+    """A discovery result no longer belongs to the live registry record."""
+
+
+def _require_discovery_binding(conn, expected: Dict[str, Any]) -> None:
+    # The row lock also serializes direct endpoint/auth updates in PostgreSQL;
+    # SQLite's surrounding BEGIN IMMEDIATE already excludes other writers.
+    lock = " FOR UPDATE" if _is_postgres_conn(conn) else ""
+    row = conn.execute(
+        "SELECT * FROM mcp_servers WHERE server_id = ?" + lock,
+        (expected["server_id"],),
+    ).fetchone()
+    fields = (
+        "server_id",
+        "registration_generation",
+        "registered_at",
+        "url",
+        "auth_type",
+        "auth_header",
+        "auth_token_env",
+        "upstream_protocol_profile",
+    )
+    if row is None or any(row[field] != expected.get(field) for field in fields):
+        raise MCPDiscoveryBindingChanged("MCP discovery registration changed.")
+
+
+@contextmanager
+def mcp_discovery_transaction(expected: Optional[Dict[str, Any]]):
+    """Bind synchronous discovery writes to the fetched registry generation.
+
+    Never span an await with this context. Existing metadata, snapshot and audit
+    writers reuse its connection and commit as one unit under the server's
+    existing lock domain. A preview has no registered writes to serialize.
+    """
+    if expected is None:
+        yield
+        return
+    server_id = expected["server_id"]
+    with _db_lock, get_conn() as conn, _rebaseline_transaction(conn, server_id):
+        _require_discovery_binding(conn, expected)
+        token = _discovery_transaction.set((conn, server_id))
+        try:
+            yield
+        finally:
+            _discovery_transaction.reset(token)
 
 
 def list_mcp_servers(
@@ -3333,6 +3401,12 @@ def _rebaseline_transaction(conn, server_id: str):
     releases at COMMIT/ROLLBACK. SQLite: callers hold _db_lock; BEGIN
     IMMEDIATE makes the multi-statement promote roll back as a unit.
     """
+    discovery = _discovery_transaction.get()
+    if discovery is not None:
+        if discovery != (conn, server_id):
+            raise MCPDiscoveryBindingChanged("MCP discovery registration changed.")
+        yield
+        return
     if _is_postgres_conn(conn):
         conn.execute("BEGIN")
         try:
@@ -3685,6 +3759,8 @@ def save_rebaseline_candidate(
     server_id: str,
     validated_tools: List[Dict[str, Any]],
     created_by: str = "",
+    *,
+    expected_server: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Stage one validated discovery result as the server's rebaseline
@@ -3718,6 +3794,10 @@ def save_rebaseline_candidate(
                 "error": "server_not_found",
                 "server_id": server_id,
             }
+        if expected_server is not None:
+            if expected_server.get("server_id") != server_id:
+                raise MCPDiscoveryBindingChanged("MCP discovery registration changed.")
+            _require_discovery_binding(conn, expected_server)
         active = _active_baseline_from_conn(conn, server_id)
         conn.execute(
             """
@@ -4064,8 +4144,8 @@ def seed_mcp_servers() -> None:
                 """
                 INSERT OR IGNORE INTO mcp_servers
                   (server_id, url, description, allowed_tools, blocked_tools,
-                   rate_limit, verified, registered_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   rate_limit, verified, registration_generation, registered_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     s["server_id"],
@@ -4075,6 +4155,7 @@ def seed_mcp_servers() -> None:
                     json.dumps(s["blocked_tools"]),
                     s["rate_limit"],
                     s["verified"],
+                    uuid.uuid4().hex,
                     datetime.now(timezone.utc).isoformat(),
                 ),
             )

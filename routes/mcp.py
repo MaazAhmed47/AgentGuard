@@ -266,13 +266,10 @@ async def mcp_discover(
     Every tool is validated for malicious patterns before being returned.
     """
     proxy.require_scope(x_api_key, "mcp.discover")
-    try:
-        server_url = await ensure_safe_outbound_url_async(
-            request.server_url, context="MCP discovery"
-        )
-    except OutboundUrlRejected as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    return await discover_mcp_tools(server_url, server_id=request.server_id)
+    result = await discover_mcp_tools(request.server_url, server_id=request.server_id)
+    if result.get("error") == "unsafe_mcp_server_url":
+        raise HTTPException(status_code=400, detail=result["message"])
+    return result
 
 
 def _candidate_summary(candidate: Optional[dict]) -> Optional[dict]:
@@ -321,14 +318,9 @@ async def mcp_rebaseline_discover(
     server = db.lookup_mcp_server(server_id)
     if not server:
         raise HTTPException(status_code=404, detail="MCP server not found.")
-    try:
-        server_url = await ensure_safe_outbound_url_async(
-            server["url"], context="MCP discovery"
-        )
-    except OutboundUrlRejected as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-
-    result = await fetch_candidate_tool_surface(server_url, server_id=server_id)
+    result = await fetch_candidate_tool_surface(server["url"], server_id=server_id)
+    if result.get("error") == "unsafe_mcp_server_url":
+        raise HTTPException(status_code=400, detail=result["message"])
     if not result.get("ok"):
         snapshot = db.get_rebaseline_review_snapshot(server_id)
         if not snapshot.get("ok"):
@@ -343,9 +335,17 @@ async def mcp_rebaseline_discover(
             "candidate": _candidate_summary(snapshot["candidate"]),
         }
 
-    candidate = db.save_rebaseline_candidate(
-        server_id, result["validated_tools"], identity["reviewer"]
-    )
+    try:
+        candidate = db.save_rebaseline_candidate(
+            server_id,
+            result["validated_tools"],
+            identity["reviewer"],
+            expected_server=result["registered"],
+        )
+    except db.MCPDiscoveryBindingChanged:
+        raise HTTPException(
+            status_code=409, detail="MCP server registration changed during discovery."
+        ) from None
     if candidate.get("ok") is False:
         raise HTTPException(status_code=404, detail="MCP server not found.")
     return {

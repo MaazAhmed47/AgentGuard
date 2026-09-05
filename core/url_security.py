@@ -123,6 +123,19 @@ def _canonical_url_parts(url: str, *, context: str) -> tuple[str, str, int]:
     return str(parsed), host, port
 
 
+def canonicalize_outbound_url(url: str, *, context: str = "outbound") -> str:
+    """Apply the outbound HTTPX URL rules without DNS or network access.
+
+    Equality of these strings is deliberately strict: query and fragment are
+    included, as are the scheme, authority and path. See the discovery endpoint
+    contract in docs/mcp-discovery-endpoint-binding.md.
+    """
+    canonical = _canonical_url_parts(url, context=context)[0]
+    # HTTPX 0.28.1 normalizes scheme case after considering default ports.
+    # Reapply the SAME parser to make HTTPS://host:443 equal https://host.
+    return _canonical_url_parts(canonical, context=context)[0]
+
+
 def _addresses_from_answers(
     answers: Sequence[tuple[Any, ...]], *, host: str, context: str
 ) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...]:
