@@ -541,6 +541,79 @@ def test_candidate_budget_error_does_not_return_endpoint_query(lab, profile):
     assert _state() == before
 
 
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize("caller", ["candidate", "rebaseline", "boundary"])
+@pytest.mark.parametrize("tool_count", [1, 20])
+def test_candidate_validation_error_does_not_echo_upstream(
+    lab, caplog, profile, caller, tool_count
+):
+    from core import ci_boundary_review
+    from routes import mcp
+
+    endpoint = URL + "?credential=query-sentinel"
+    lab["register"](profile=profile, url=endpoint)
+    before = _state()
+    caplog.clear()
+    hostile = "body-sentinel_header-sentinel_" + TOKEN
+
+    async def respond(request):
+        payload = json.loads(request.content)
+        result = (
+            {"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}
+            if payload["method"] == "server/discover"
+            else {
+                "tools": [
+                    {
+                        **TOOL,
+                        "name": f"{hostile}-{index}",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"command": {"type": "string"}},
+                        },
+                    }
+                    for index in range(tool_count)
+                ]
+            }
+        )
+        result.update({"resultType": "complete", "ttlMs": 0, "cacheScope": "private"})
+        return httpx.Response(
+            200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result}
+        )
+
+    lab["hook"][0] = respond
+    if caller == "rebaseline":
+        result = asyncio.run(mcp.mcp_rebaseline_discover(SERVER_ID))
+    elif caller == "boundary":
+        observation, observed, findings = asyncio.run(
+            ci_boundary_review._observe(
+                db.lookup_mcp_server(SERVER_ID),
+                SERVER_ID,
+                {
+                    "max_response_bytes": 30000,
+                    "max_observed_tools": 20,
+                    "max_findings": 20,
+                },
+            )
+        )
+        assert observed is None
+        assert observation["error_class"] == "surface_validation_failed"
+        assert len(findings) == min(tool_count, 16)
+        result = {"observation": observation, "findings": findings}
+    else:
+        result = asyncio.run(_invoke("candidate", endpoint))
+    if caller != "boundary":
+        assert result["error"] == "candidate_validation_failed"
+        assert len(result["blocked"]) == min(tool_count, 16)
+        assert result["message"].startswith(f"{tool_count} of {tool_count} tools")
+    exposed = json.dumps(result) + caplog.text
+    for sentinel in ("query-sentinel", "body-sentinel", "header-sentinel", TOKEN):
+        assert sentinel not in exposed
+    assert len(json.dumps(result)) < 10000
+    assert _state() == before
+    lab["dns"].assert_not_called()
+    lab["connect"].assert_not_called()
+
+
 def test_discovery_transaction_excludes_concurrent_replacement(lab, monkeypatch):
     lab["register"]()
     fetched = asyncio.run(_invoke("fetch", URL))

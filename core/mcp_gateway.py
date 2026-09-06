@@ -501,9 +501,9 @@ def _malformed_tool_result(tool: Any, reason: str) -> ScanResult:
     )
 
 
-def _safe_tool_label(value: Any) -> str:
+def _safe_tool_label(value: Any, *, disclose_name: bool = True) -> str:
     text = str(value or "")
-    if re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", text):
+    if disclose_name and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", text):
         return text
     digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:12]
     return f"tool-sha256-{digest}"
@@ -1028,7 +1028,16 @@ async def fetch_candidate_tool_surface(
                 f"{len(blocked)} of {len(tools)} tools failed validation; "
                 "candidate rejected, active baseline untouched."
             ),
-            "blocked": blocked,
+            "blocked": [
+                {
+                    "tool_name": _safe_tool_label(
+                        entry["tool_name"], disclose_name=False
+                    ),
+                    "reason": "MCP tool definition failed validation.",
+                    "threat_type": entry["threat_type"],
+                }
+                for entry in blocked[:16]
+            ],
         }
 
     return {

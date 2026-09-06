@@ -1305,7 +1305,8 @@ def test_candidate_validation_failure_rejects_whole_candidate():
     )
     assert result["ok"] is False
     assert result["error"] == "candidate_validation_failed"
-    assert any(b["tool_name"] == "bash" for b in result["blocked"])
+    assert result["blocked"][0]["tool_name"].startswith("tool-sha256-")
+    assert result["blocked"][0]["threat_type"] == "MALICIOUS_MCP_TOOL_NAME"
     assert _full_state_snapshot() == before
 
 

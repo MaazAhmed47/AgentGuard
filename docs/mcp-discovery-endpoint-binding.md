@@ -50,11 +50,14 @@ holding the existing per-server database transaction and, on PostgreSQL, a row
 lock. Existing metadata, snapshot and audit writers share that transaction.
 Rebaseline candidate staging performs the same locked comparison. A stale result
 is rejected before writing to a replacement registration. No database lock spans
-the upstream network request. Receipt content and quarantine rules are unchanged.
+the upstream network request. Receipt schemas and quarantine rules are unchanged.
 
-Discovery transport failures contain bounded categories/messages, without the
-endpoint URL, upstream body, headers, token, exception chain or traceback. Normal
-successful discovery still returns tool definitions and its canonical URL;
+Discovery transport and candidate validation failures contain bounded
+categories/messages, without the endpoint URL, upstream body, headers, token,
+exception chain or traceback.
+Candidate failures include at most 16 rejected-tool summaries with digest labels,
+static reasons and validator threat classes; the message counts all rejected tools.
+Normal successful discovery still returns tool definitions and its canonical URL;
 registry URLs should not be used as secret storage. The existing outbound client
 keeps redirects disabled and suppresses HTTPX/HTTPCore URL logging by default.
 Operator overrides of dependency logging are outside that default guarantee.
