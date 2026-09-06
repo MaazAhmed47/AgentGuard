@@ -10,7 +10,11 @@ from typing import Optional, Dict, Any
 from models.schemas import ScanResult, ThreatLevel
 from core.metadata_policy import evaluate_metadata_policy
 from core.outbound_http import create_async_client
-from core.url_security import OutboundUrlRejected, ensure_safe_outbound_url_async
+from core.url_security import (
+    OutboundUrlRejected,
+    canonicalize_outbound_url,
+    ensure_safe_outbound_url_async,
+)
 from core.tool_inspector import inspect_tool_call
 from core.tool_metadata import normalize_tool_metadata
 from core import db
@@ -497,9 +501,9 @@ def _malformed_tool_result(tool: Any, reason: str) -> ScanResult:
     )
 
 
-def _safe_tool_label(value: Any) -> str:
+def _safe_tool_label(value: Any, *, disclose_name: bool = True) -> str:
     text = str(value or "")
-    if re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", text):
+    if disclose_name and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", text):
         return text
     digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:12]
     return f"tool-sha256-{digest}"
@@ -763,18 +767,34 @@ async def _fetch_tool_list_payload(
     """
     profile = MCP_UPSTREAM_LEGACY_PROFILE
     try:
+        registered = db.lookup_mcp_server(server_id) if server_id else None
+        if server_id and registered is None:
+            return {
+                "ok": False,
+                "error": "server_not_found",
+                "message": "MCP server is not registered.",
+            }
+        if registered is not None:
+            registered_url = canonicalize_outbound_url(
+                registered["url"], context="MCP discovery"
+            )
+            if (
+                canonicalize_outbound_url(server_url, context="MCP discovery")
+                != registered_url
+            ):
+                return {
+                    "ok": False,
+                    "error": "mcp_discovery_endpoint_mismatch",
+                    "message": "Discovery endpoint does not match the registered MCP server.",
+                }
+            server_url = registered_url
+        # Binding must precede secrets, client construction AND URL/DNS checks.
+        # URL-only previews never infer a registry identity or its credentials.
         server_url = await ensure_safe_outbound_url_async(
             server_url, context="MCP discovery"
         )
-        registered = (
-            db.lookup_mcp_server(server_id)
-            if server_id
-            else db.lookup_mcp_server_by_url(server_url)
-        )
-        registry_server_id = server_id or (
-            registered.get("server_id") if registered else None
-        )
-        auth_headers = _resolve_upstream_auth_headers(registered)
+        registry_server_id = registered["server_id"] if registered else None
+        auth_headers = _resolve_upstream_auth_headers(registered) if registered else {}
         profile = _upstream_protocol_profile(registered)
 
         async with create_async_client(
@@ -849,7 +869,6 @@ async def _fetch_tool_list_payload(
                 "ok": False,
                 "error": "mcp_discovery_error",
                 "message": "MCP tools/list result.tools must be a list.",
-                "server_url": server_url,
             }
         if profile == MCP_UPSTREAM_2026_PROFILE:
             schema_valid_tools = []
@@ -881,8 +900,7 @@ async def _fetch_tool_list_payload(
             return {
                 "ok": False,
                 "error": "duplicate_tool_names",
-                "message": f"MCP discovery returned duplicate tool names: {sorted(duplicate_tool_names)}.",
-                "server_url": server_url,
+                "message": "MCP discovery returned duplicate tool names.",
             }
         return {
             "ok": True,
@@ -892,14 +910,17 @@ async def _fetch_tool_list_payload(
             "upstream_protocol_profile": profile,
             "tools": tools,
         }
-    except OutboundUrlRejected as exc:
-        return {"ok": False, "error": "unsafe_mcp_server_url", "message": str(exc)}
-    except UpstreamAuthConfigError as exc:
+    except OutboundUrlRejected:
+        return {
+            "ok": False,
+            "error": "unsafe_mcp_server_url",
+            "message": "MCP discovery URL is invalid or not allowed.",
+        }
+    except UpstreamAuthConfigError:
         return {
             "ok": False,
             "error": "upstream_auth_unavailable",
-            "message": str(exc),
-            "server_url": server_url,
+            "message": "MCP upstream authentication is unavailable.",
         }
     except MCPUpstreamResponseError as exc:
         error = exc.error
@@ -917,7 +938,6 @@ async def _fetch_tool_list_payload(
             "ok": False,
             "error": error,
             "message": message,
-            "server_url": server_url,
         }
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code if exc.response is not None else None
@@ -925,16 +945,14 @@ async def _fetch_tool_list_payload(
             "ok": False,
             "error": "upstream_http_error",
             "message": f"MCP server returned HTTP {status or 'error'}.",
-            "server_url": server_url,
         }
     except httpx.TimeoutException:
-        return {"ok": False, "error": "MCP server timeout", "server_url": server_url}
+        return {"ok": False, "error": "MCP server timeout"}
     except Exception:
         return {
             "ok": False,
             "error": "mcp_discovery_error",
             "message": "MCP discovery failed.",
-            "server_url": server_url,
         }
 
 
@@ -969,7 +987,6 @@ async def fetch_candidate_tool_surface(
                 f"MCP server advertised {len(tools)} tools, above the configured "
                 f"boundary-review ceiling of {int(max_tools)}."
             ),
-            "server_url": fetched["server_url"],
         }
     validated_tools = []
     blocked = []
@@ -1011,13 +1028,22 @@ async def fetch_candidate_tool_surface(
                 f"{len(blocked)} of {len(tools)} tools failed validation; "
                 "candidate rejected, active baseline untouched."
             ),
-            "blocked": blocked,
-            "server_url": fetched["server_url"],
+            "blocked": [
+                {
+                    "tool_name": _safe_tool_label(
+                        entry["tool_name"], disclose_name=False
+                    ),
+                    "reason": "MCP tool definition failed validation.",
+                    "threat_type": entry["threat_type"],
+                }
+                for entry in blocked[:16]
+            ],
         }
 
     return {
         "ok": True,
         "server_url": fetched["server_url"],
+        "registered": fetched["registered"],
         "tool_count": len(validated_tools),
         "tools": [entry["tool"] for entry in validated_tools],
         "validated_tools": validated_tools,
@@ -1076,6 +1102,25 @@ async def discover_mcp_tools(
     fetched = await _fetch_tool_list_payload(server_url, timeout, server_id)
     if not fetched.get("ok"):
         return fetched
+    try:
+        with db.mcp_discovery_transaction(fetched["registered"]):
+            return _apply_discovered_tools(fetched)
+    except db.MCPDiscoveryBindingChanged:
+        return {
+            "ok": False,
+            "error": "mcp_discovery_registration_changed",
+            "message": "MCP server registration changed during discovery; retry discovery.",
+        }
+    except Exception:
+        return {
+            "ok": False,
+            "error": "mcp_discovery_error",
+            "message": "MCP discovery failed.",
+        }
+
+
+def _apply_discovered_tools(fetched: Dict[str, Any]) -> Dict[str, Any]:
+    """Process a fetched surface synchronously inside its registry transaction."""
     server_url = fetched["server_url"]
     registry_server_id = fetched["registry_server_id"]
     profile = fetched["upstream_protocol_profile"]
@@ -1204,7 +1249,6 @@ async def discover_mcp_tools(
                             f"MCP server '{registry_server_id}' was removed "
                             "during discovery; no tool metadata was persisted."
                         ),
-                        "server_url": server_url,
                     }
                 registry["persisted"] = True
                 if definition_requires_review:
@@ -1292,7 +1336,6 @@ async def discover_mcp_tools(
             "ok": False,
             "error": "mcp_discovery_error",
             "message": "MCP discovery failed.",
-            "server_url": server_url,
         }
 
 

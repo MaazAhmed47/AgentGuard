@@ -1305,7 +1305,8 @@ def test_candidate_validation_failure_rejects_whole_candidate():
     )
     assert result["ok"] is False
     assert result["error"] == "candidate_validation_failed"
-    assert any(b["tool_name"] == "bash" for b in result["blocked"])
+    assert result["blocked"][0]["tool_name"].startswith("tool-sha256-")
+    assert result["blocked"][0]["threat_type"] == "MALICIOUS_MCP_TOOL_NAME"
     assert _full_state_snapshot() == before
 
 
@@ -1409,7 +1410,11 @@ def test_route_discover_waits_for_promote_and_returns_one_after_state(
 
     async def fetched_candidate(*_args, **_kwargs):
         fetched.set()
-        return {"ok": True, "validated_tools": validated_d}
+        return {
+            "ok": True,
+            "validated_tools": validated_d,
+            "registered": db.lookup_mcp_server(SERVER_ID),
+        }
 
     monkeypatch.setattr(db, "_replace_tool_metadata_from_candidate", holding_replace)
     monkeypatch.setattr("routes.mcp.fetch_candidate_tool_surface", fetched_candidate)

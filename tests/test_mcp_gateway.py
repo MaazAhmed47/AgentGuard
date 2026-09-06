@@ -399,7 +399,7 @@ def test_discovery_metadata_and_persistence():
     with patch("core.mcp_gateway.httpx.AsyncClient", return_value=mock_client):
         discovery = asyncio.run(
             discover_mcp_tools(
-                "http://example.test/mcp",
+                "http://localhost:9778/mcp",
                 server_id="_test_discovery_persist",
             )
         )
@@ -702,7 +702,7 @@ def test_discovery_removed_tool_is_quarantined():
         with patch("core.mcp_gateway.httpx.AsyncClient", return_value=mock_client):
             discovery = asyncio.run(
                 discover_mcp_tools(
-                    "http://example.test/mcp",
+                    "http://localhost:9779/mcp",
                     server_id=server_id,
                 )
             )

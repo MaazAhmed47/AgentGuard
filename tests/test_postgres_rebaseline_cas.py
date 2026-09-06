@@ -1768,3 +1768,82 @@ def test_per_tool_approval_timestamp_lifecycle_on_postgres(pg_db):
     assert audit["drift_baseline_hash"] == reviewed_b
     assert audit["drift_current_hash"] == reviewed_b
     assert pg_db.verify_mcp_audit_record(audit["id"])["chain_verified"] is True
+
+
+@pytest.mark.parametrize("change", ["endpoint", "auth", "reregister"])
+def test_discovery_binding_rejects_stale_postgres_registration(pg_db, change):
+    expected = pg_db.lookup_mcp_server(SERVER_ID)
+    if change == "reregister":
+        pg_db.unregister_mcp_server(SERVER_ID)
+        pg_db.register_mcp_server(SERVER_ID, {"url": expected["url"]})
+        with pg_db.get_conn() as conn:
+            conn.execute(
+                "UPDATE mcp_servers SET registered_at=? WHERE server_id=?",
+                (expected["registered_at"], SERVER_ID),
+            )
+    else:
+        field, value = (
+            ("url", "http://localhost:9782/mcp")
+            if change == "endpoint"
+            else ("auth_token_env", "CHANGED_DISCOVERY_AUTH_ENV")
+        )
+        with pg_db.get_conn() as conn:
+            conn.execute(
+                f"UPDATE mcp_servers SET {field}=? WHERE server_id=?",
+                (value, SERVER_ID),
+            )
+    before = _server_state_counts(pg_db)
+    with pytest.raises(pg_db.MCPDiscoveryBindingChanged):
+        with pg_db.mcp_discovery_transaction(expected):
+            pytest.fail("stale discovery reached persistence")
+    with pytest.raises(pg_db.MCPDiscoveryBindingChanged):
+        pg_db.save_rebaseline_candidate(
+            SERVER_ID, _validated(pg_db, [TOOL_A]), expected_server=expected
+        )
+    assert _server_state_counts(pg_db) == before
+
+
+def test_discovery_binding_postgres_row_lock_excludes_endpoint_update(
+    pg_db, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    import psycopg2
+
+    expected = pg_db.lookup_mcp_server(SERVER_ID)
+    monkeypatch.setattr(pg_db, "_db_lock", _NoOpLock())
+
+    def replace_endpoint():
+        with pg_db.get_conn() as conn:
+            conn.execute("SET lock_timeout = '200ms'")
+            try:
+                with pytest.raises(psycopg2.errors.LockNotAvailable):
+                    conn.execute(
+                        "UPDATE mcp_servers SET url=? WHERE server_id=?",
+                        ("http://localhost:9782/mcp", SERVER_ID),
+                    )
+            finally:
+                conn.execute("RESET lock_timeout")
+
+    with pg_db.mcp_discovery_transaction(expected):
+        _seed_baseline(pg_db, [TOOL_A])
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(replace_endpoint).result(timeout=5)
+    assert pg_db.lookup_mcp_server(SERVER_ID)["url"] == expected["url"]
+    assert pg_db.get_known_tool_names(SERVER_ID) == {TOOL_A["name"]}
+
+
+def test_discovery_binding_postgres_nested_writes_rollback_together(pg_db):
+    expected = pg_db.lookup_mcp_server(SERVER_ID)
+    before = _server_state_counts(pg_db)
+    with pytest.raises(RuntimeError, match="synthetic rollback"):
+        with pg_db.mcp_discovery_transaction(expected):
+            _seed_baseline(pg_db, [TOOL_A])
+            pg_db.save_tool_surface_snapshot("sha256:" + "a" * 64, "{}")
+            pg_db.log_mcp_audit_event(
+                {"server_id": SERVER_ID, "tool_name": TOOL_A["name"], "action": "allow"}
+            )
+            raise RuntimeError("synthetic rollback")
+    assert _server_state_counts(pg_db) == before
+    assert pg_db.list_mcp_audit_logs() == []
+    assert pg_db.get_tool_surface_snapshot("sha256:" + "a" * 64) is None
+    assert pg_db._discovery_transaction.get() is None
